@@ -224,7 +224,7 @@ flowchart TD
 ## 🗂️ Project structure
 
 ```text
-trip-planner-agent/
+trip-agent/
 ├── app/
 │   ├── agent.py        🧠 the agent loop: think → act → observe
 │   ├── tools.py        🔧 the 7 tools, their validation and cache
@@ -245,8 +245,8 @@ trip-planner-agent/
 ## 🚀 Quick start
 
 ```bash
-git clone https://github.com/saurabh27kashyap/trip-planner-agent.git
-cd trip-planner-agent
+git clone https://github.com/saurabh27kashyap/trip-agent.git
+cd trip-agent
 
 python -m venv .venv
 .venv\Scripts\activate          # macOS/Linux: source .venv/bin/activate
