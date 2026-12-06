@@ -329,3 +329,30 @@ def test_hotels_for_an_unsupported_place_says_so(tools, monkeypatch):
     out = tools.run("get_hotels", {"place": "Kaza, Himachal Pradesh, India",
                                    "check_in": "2026-12-13", "check_out": "2026-12-16"})
     assert "No live hotel prices" in out
+
+
+def test_a_big_foreign_city_beats_a_small_indian_namesake(tools, monkeypatch):
+    monkeypatch.setattr(tools_module, "get_json", lambda url, params: {"results": [
+        {"name": "Dubai", "admin1": "Uttar Pradesh", "country": "India", "country_code": "IN",
+         "latitude": 26.0, "longitude": 80.0},
+        {"name": "Dubai", "admin1": "Dubai", "country": "United Arab Emirates", "country_code": "AE",
+         "population": 3_000_000, "latitude": 25.2, "longitude": 55.3}]})
+    assert tools.run("find_city", {"name": "Dubai"}) == "Found: Dubai, Dubai, United Arab Emirates"
+
+
+def test_an_international_route_is_a_flight(tools):
+    tools.places["Delhi, India"] = {"lat": 28.6, "lon": 77.2}
+    tools.places["Paris, France"] = {"lat": 48.9, "lon": 2.35}
+    out = tools.run("get_route", {"from_place": "Delhi, India", "to_place": "Paris, France"})
+    assert "international trip" in out and "flight" in out
+
+
+def test_no_road_route_is_not_reported_as_an_outage(tools, monkeypatch):
+    def no_road(url, params):
+        raise httpx.HTTPStatusError("400", request=httpx.Request("GET", url),
+                                    response=httpx.Response(400, request=httpx.Request("GET", url)))
+    monkeypatch.setattr(tools_module, "get_json", no_road)
+    tools.places["Chennai, India"] = {"lat": 13.1, "lon": 80.3}
+    tools.places["Port Blair, India"] = {"lat": 11.6, "lon": 92.7}
+    out = tools.run("get_route", {"from_place": "Chennai, India", "to_place": "Port Blair, India"})
+    assert "No road route" in out and "not responding" not in out

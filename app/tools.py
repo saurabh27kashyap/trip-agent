@@ -261,8 +261,17 @@ class Tools:
         if cached := self._cached(key):
             return cached
         straight = _haversine_km(a, b)
-        data = get_json(f"https://router.project-osrm.org/route/v1/driving/"
-                        f"{a['lon']},{a['lat']};{b['lon']},{b['lat']}", {"overview": "false"})
+        if from_place.rsplit(",", 1)[-1] != to_place.rsplit(",", 1)[-1]:  # different countries
+            return self._store(key, f"{from_place} -> {to_place} is an international trip "
+                                    f"({straight} km in a straight line): plan it as a flight. "
+                                    "Live flight fares are not available.")
+        try:
+            data = get_json(f"https://router.project-osrm.org/route/v1/driving/"
+                            f"{a['lon']},{a['lat']};{b['lon']},{b['lat']}", {"overview": "false"})
+        except httpx.HTTPStatusError as err:
+            if err.response.status_code != 400:
+                raise
+            data = {}  # OSRM answers 400 when no road connects the two places
         if data.get("code") != "Ok" or not data.get("routes"):
             return self._store(key, f"No road route from {from_place} to {to_place} "
                                     f"(straight line {straight} km). Suggest flying.")
@@ -409,16 +418,13 @@ class Tools:
 
 
 def _clear_winner(results: list[dict]) -> str | None:
-    """'Name, State' of the Indian match that is clearly the big city (Delhi, Shimla,
-    Udaipur in Rajasthan), so the user isn't asked which one they mean."""
-    indian = sorted((r for r in results if r.get("country_code") == "IN"),
-                    key=lambda r: r.get("population") or 0, reverse=True)
-    if not indian:
-        return None
-    top = indian[0].get("population") or 0
-    second = (indian[1].get("population") or 0) if len(indian) > 1 else 0
+    """'Name, State' of the match that is clearly the big city (Delhi; Udaipur in Rajasthan;
+    Dubai in the UAE rather than a village called Dubai in UP), so the user isn't asked."""
+    ranked = sorted(results, key=lambda r: r.get("population") or 0, reverse=True)
+    top = ranked[0].get("population") or 0
+    second = (ranked[1].get("population") or 0) if len(ranked) > 1 else 0
     if top >= 100_000 and second < top / 5:
-        return ", ".join(x for x in (indian[0]["name"], indian[0].get("admin1")) if x)
+        return ", ".join(x for x in (ranked[0]["name"], ranked[0].get("admin1")) if x)
     return None
 
 
