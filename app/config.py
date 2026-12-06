@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     fallback_model: str = "openai/gpt-oss-20b"
 
     max_retries: int = 3      # tries per model before moving to the fallback
-    max_steps: int = 8        # the agent loop never runs longer than this
+    max_steps: int = 12       # the agent loop never runs longer than this
     history_turns: int = 6    # short-term memory: how many recent user turns to keep
 
     rate_limit_per_minute: int = 10

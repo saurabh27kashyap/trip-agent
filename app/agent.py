@@ -13,7 +13,8 @@ import logging
 import time
 from datetime import date, timedelta
 
-from app.guardrails import FALLBACK, REFUSAL, check_input, check_output, in_scope, wrong_script
+from app.guardrails import (FALLBACK, REFUSAL, check_input, check_output, in_scope,
+                             ungrounded_prices, wrong_script)
 from app.llm import LLM
 from app.memory import Conversation
 from app.tools import TOOL_SCHEMAS, Tools, short_args
@@ -52,6 +53,8 @@ You need: (1) destination, (2) starting city, (3) dates or number of nights,
      (or "flight" if the user asks for it)
    - style: "mid" unless the user says budget/cheap or premium/luxury
    - overrides: any price the user gave you, e.g. {{"food_per_person_day": 800}}
+   - user_budget: the user's budget in rupees if they gave one. If they didn't say "per
+     person", treat it as the total for the group and say so.
 4. save_preference when the user states a NEW lasting fact (home city, diet, health,
    feels cold, wears glasses). Skip facts already listed above.
 5. save_plan ONLY when the user asks to save. Pass the full plan you gave them.
@@ -72,12 +75,14 @@ Travellers, Travel mode (with one-way km), Budget style.
 
 ## 🌦️ Weather
 A table with columns: Date | Min °C | Max °C | Rain % | Snow cm | UV, one row per day.
-Then a 1-2 line takeaway (coldest night, snow days, sunny days) and the altitude.
+Only days that get_weather returned go in the table; for later days write "no forecast
+yet". Then a 1-2 line takeaway (coldest night, snow days, sunny days) and the altitude.
 Flag altitude above 2500 m (altitude sickness), UV above 6 (sunscreen), snow (warm boots).
 
 ## 🏨 Where to stay
-A table with columns: Hotel | Rating | Price / night | Site, with 4-5 hotels from
-get_hotels, cheapest first. Then name three picks: 💸 Budget, ⭐ Best value, 💎 Premium,
+If get_hotels returned no live prices, say so in one line and SKIP this table: never
+invent hotel names. Otherwise a table with columns: Hotel | Rating | Price / night | Site,
+with 4-5 hotels from get_hotels, cheapest first. Then name three picks: 💸 Budget, ⭐ Best value, 💎 Premium,
 with one line each on why. Say the prices are live per room per night and may exclude taxes.
 
 ## 📅 Day-by-day plan
@@ -100,6 +105,13 @@ from estimate_budget. Source is "🟢 Live" ONLY for the Stay line, and only whe
 LIVE. Every other line is "🟡 Estimate" (travel uses a live distance but an estimated
 per-km rate). Then show the TOTAL and the per-person cost in bold, and one
 line telling the user they can give their own rates ("food 800 a day") to update it.
+If the user gave a budget, start this section with the VERDICT from estimate_budget:
+- FITS: say so.
+- OVER: show the cheaper version's cost and offer to switch to it.
+- UNREALISTIC: say clearly and kindly that it isn't possible, give the minimum
+  realistic cost, and list the ways to cut WITHOUT rupee amounts (you can only quote
+  figures a tool gave you). Offer to recalculate one of them. Still give the rest of the
+  plan. Never shrink numbers to fit the budget.
 
 ## 🎒 What to pack
 Three groups: ### 👕 Clothes, ### 💊 Health & safety, ### 📱 Documents & gadgets.
@@ -125,7 +137,6 @@ End with one line offering to save the plan or adjust it.
   part is missing and continue with the rest.
 - A trip more than 16 days away has no forecast yet: give general advice for that place
   and month, clearly labelled "general advice, not a forecast".
-- If the message has nothing to do with travel, reply exactly: "{refusal}"
 - Reply in the user's language and script. If they write Hinglish in English letters,
   reply in Hinglish in English letters, never in Devanagari."""
 
@@ -145,6 +156,7 @@ class TripAgent:
             self.conversation.add({"role": "assistant", "content": REFUSAL})
             return REFUSAL
 
+        corrected = False  # one automatic correction per message, so it can't loop
         for step in range(1, self.max_steps + 1):
             # 1. THINK - system prompt (rebuilt each time, so new preferences show up)
             #    plus the recent conversation (short-term memory).
@@ -156,12 +168,22 @@ class TripAgent:
                 refusal=REFUSAL, preferences=self.tools.preferences.as_text())
             messages = [{"role": "system", "content": system}] + self.conversation.recent()
             started = time.monotonic()
-            msg = self.llm.chat(messages, tools=TOOL_SCHEMAS)
+            # Last step: no more tools, so it answers with the data it already has
+            # instead of the user getting "Sorry, I couldn't finish".
+            last = step == self.max_steps
+            msg = self.llm.chat(messages, tools=TOOL_SCHEMAS, tool_choice="none" if last else "auto")
             log.info("STEP %d | model replied in %.1fs", step, time.monotonic() - started)
 
             # No tool asked for: this is the final answer. Stop.
             if not msg.tool_calls:
                 answer = check_output(msg.content)
+                problem = self._check_answer(answer)
+                if problem and not corrected:
+                    corrected = True
+                    log.info("CHECK | sending the answer back: %s", problem[:100])
+                    self.conversation.add({"role": "assistant", "content": answer})
+                    self.conversation.add({"role": "user", "content": f"(Automatic check, not the user) {problem}"})
+                    continue
                 if wrong_script(text, answer):  # OUTPUT GUARDRAIL: one rewrite
                     log.info("OUTPUT | answer was in Devanagari, asking for English letters")
                     fixed = self.llm.chat(messages + [
@@ -189,6 +211,26 @@ class TripAgent:
         log.warning("Hit max_steps (%d) without a final answer", self.max_steps)
         self.conversation.add({"role": "assistant", "content": FALLBACK})
         return FALLBACK
+
+
+    def _check_answer(self, answer: str) -> str | None:
+        """Code-level checks on a final answer. A prompt alone doesn't stop a weak model."""
+        # The scope guard already let this message in, so a refusal here is a mistake.
+        if answer.startswith(REFUSAL[:30]):
+            return ("This message IS about a trip and was already approved. Do not refuse. "
+                    "Write the plan from the tool results you have.")
+        # GROUNDING: every rupee amount must come from a tool result or the user.
+        invented = ungrounded_prices(answer, self._facts())
+        if invented:
+            return (f"These amounts are not from any tool result: {', '.join(invented[:8])}. "
+                    "Call estimate_budget if you haven't, then rewrite the answer using only figures "
+                    "from tool results. Never invent hotel names or prices.")
+        return None
+
+    def _facts(self) -> str:
+        """Everything the answer may quote numbers from: tool results and the user's own words."""
+        return "\n".join(str(m.get("content", "")) for m in self.conversation.recent()
+                         if m["role"] in ("tool", "user"))
 
 
 def _parse(raw: str | None) -> dict:

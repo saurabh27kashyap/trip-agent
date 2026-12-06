@@ -50,8 +50,9 @@ class FakeLLM:
     def __init__(self, replies, allowed=True):
         self.replies, self.allowed, self.calls = list(replies), allowed, 0
 
-    def chat(self, messages, tools):
+    def chat(self, messages, tools, tool_choice="auto"):
         self.calls += 1
+        self.last_tool_choice = tool_choice
         return self.replies.pop(0)
 
     def classify(self, system, user):
@@ -78,6 +79,7 @@ def test_loop_stops_at_max_steps(tools):
     llm = FakeLLM([says(None, call("find_city", name="Manali")) for _ in range(10)])
     assert agent_with(llm, tools, max_steps=3).reply("Manali trip") == FALLBACK
     assert llm.calls == 3
+    assert llm.last_tool_choice == "none"  # the last step may not call tools
 
 
 def test_off_topic_is_refused_before_the_agent_runs(tools):
@@ -96,13 +98,19 @@ def test_a_refused_message_is_still_remembered(tools):
 
 # --- Tool guardrails ---------------------------------------------------------
 def test_weather_needs_a_place_from_find_city(tools):
-    assert "find_city first" in tools.run("get_weather", {"place": "Goa", "start_date": "2026-12-06", "days": 2})
+    assert "unknown place" in tools.run("get_weather", {"place": "Goa", "start_date": "2026-12-06", "days": 2})
 
 
 def test_weather_rejects_past_and_far_dates(tools):
     tools.run("find_city", {"name": "Manali"})
     assert "in the past" in tools.run("get_weather", {"place": PLACE, "start_date": "2026-12-01", "days": 2})
     assert "No forecast yet" in tools.run("get_weather", {"place": PLACE, "start_date": "2027-01-10", "days": 2})
+
+
+def test_weather_returns_the_forecast_part_of_a_longer_trip(tools):
+    tools.run("find_city", {"name": "Manali"})
+    out = tools.run("get_weather", {"place": PLACE, "start_date": "2026-12-19", "days": 4})
+    assert "-4.8°C" in out and "No forecast yet after 2026-12-20" in out
 
 
 def test_weather_reports_altitude_and_snow(tools):
@@ -356,3 +364,49 @@ def test_no_road_route_is_not_reported_as_an_outage(tools, monkeypatch):
     tools.places["Port Blair, India"] = {"lat": 11.6, "lon": 92.7}
     out = tools.run("get_route", {"from_place": "Chennai, India", "to_place": "Port Blair, India"})
     assert "No road route" in out and "not responding" not in out
+
+
+# --- Budget reality check and price grounding -----------------------------------
+def test_an_unrealistic_budget_is_called_out(tools):
+    out = tools.run("estimate_budget", {"people": 4, "start_date": "2026-12-20", "end_date": "2026-12-24",
+                                        "distance_km": 116, "travel_mode": "car", "user_budget": 4000})
+    assert "VERDICT: UNREALISTIC" in out and "Even the cheapest version costs" in out
+    assert "rooms at ₹1,500/night, food ₹600" in out  # the cheap rates are stated, not left to the model
+
+
+def test_a_budget_that_fits_only_the_cheap_version(tools):
+    out = tools.run("estimate_budget", {"people": 2, "start_date": "2026-12-20", "end_date": "2026-12-21",
+                                        "distance_km": 50, "travel_mode": "car", "user_budget": 6000})
+    assert "VERDICT: OVER" in out and "fits" in out
+
+
+def test_ungrounded_prices_are_found():
+    from app.guardrails import ungrounded_prices
+    sources = "TOTAL: ₹1,18,582 = ₹19,764 per person\nuser: budget 4k"
+    assert ungrounded_prices("Total ₹1,18,582, you said ₹4k", sources) == []
+    assert ungrounded_prices("Hotel A ₹1,500/night", sources) == ["₹1,500"]
+    assert ungrounded_prices("Fuel ₹12/km", sources) == []  # small rates are ignored
+    assert ungrounded_prices("Fewer nights: ₹20-25k", sources) == ["₹20-25k"]  # a made-up range
+    assert ungrounded_prices("about ₹1.18 lakh, roughly ₹19.8k each", sources) == []  # rounding is fine
+
+
+def test_agent_sends_back_an_answer_with_invented_prices(tools):
+    llm = FakeLLM([says("Hotel A costs ₹9,999 a night."), says("Your budget of ₹4,000 is too low.")])
+    answer = agent_with(llm, tools).reply("Bodh Gaya trip, budget 4000")
+    assert answer == "Your budget of ₹4,000 is too low." and llm.calls == 2
+
+
+def test_a_sloppy_label_still_finds_the_place(tools):
+    tools.run("find_city", {"name": "Manali"})
+    out = tools.run("get_weather", {"place": "manalli , himachal pradesh , india", "start_date": "2026-12-06", "days": 1})
+    assert "altitude 2133 m" in out
+
+
+def test_a_wrong_label_lists_the_right_ones(tools):
+    tools.run("find_city", {"name": "Manali"})
+    assert PLACE in tools.run("get_weather", {"place": "Paris", "start_date": "2026-12-06", "days": 1})
+
+
+def test_a_refusal_inside_the_loop_is_sent_back(tools):
+    llm = FakeLLM([says(REFUSAL), says("Here is your Bodh Gaya plan.")])
+    assert agent_with(llm, tools).reply("Bodh Gaya trip") == "Here is your Bodh Gaya plan."

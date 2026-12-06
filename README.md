@@ -7,7 +7,7 @@
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
 ![LLM](https://img.shields.io/badge/LLM-Groq%20gpt--oss-F55036)
-![Tests](https://img.shields.io/badge/tests-30%20passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-41%20passing-2ea44f)
 ![APIs](https://img.shields.io/badge/data%20APIs-free%2C%20no%20key-blue)
 
 </div>
@@ -94,7 +94,7 @@ flowchart TD
     style R fill:#e6ffed,stroke:#2ea44f
 ```
 
-The loop **stops** when the LLM answers without calling a tool, or after `MAX_STEPS = 8`
+The loop **stops** when the LLM answers without calling a tool, or after `MAX_STEPS = 12`
 rounds, so it can never loop forever.
 
 ---
@@ -175,7 +175,7 @@ invents a price.**
 flowchart LR
     A["1️⃣ Input<br/>length limit<br/>injection patterns"] --> B["2️⃣ Scope<br/>small LLM classifier<br/>fails closed"]
     B --> C["3️⃣ Tools<br/>validate every argument<br/>safe file paths"]
-    C --> D["4️⃣ Loop<br/>max 8 steps"]
+    C --> D["4️⃣ Loop<br/>max 12 steps"]
     D --> E["5️⃣ Output<br/>no empty answers<br/>no raw errors"]
 ```
 
@@ -184,9 +184,10 @@ flowchart LR
 | **Input** | Over-long messages and prompt injection, with no LLM call needed | `"Ignore all previous instructions"` → rejected |
 | **Scope** | Anything not about travel; when unsure, it refuses | `"Write bubble sort"` → polite refusal |
 | **Tools** | Bad arguments | Weather only for places `find_city` returned; no past dates; 1 to 30 people; files can't leave `data/plans/` |
-| **Loop** | Runaway agents | Hard stop after 8 steps |
+| **Loop** | Runaway agents | Hard stop after 12 steps; the last step must answer with the data it has |
 | **Output** | Broken replies | An empty answer becomes a safe message; an English question that gets a Devanagari answer is rewritten |
-| **Grounding** | Hallucinated facts | Every rupee comes from `get_hotels` or `estimate_budget`; weather and distance only from tools |
+| **Grounding** | Hallucinated facts | Code checks every ₹ amount in the answer against tool results; weather and distance only from tools |
+| **Reality check** | Unrealistic budgets | `estimate_budget` compares the user's budget with the cheapest version and says FITS, OVER or UNREALISTIC |
 | **Abuse** | Spam | Per-client rate limit on the API |
 
 ---
@@ -234,7 +235,7 @@ trip-agent/
 │   ├── session.py      🔌 builds one agent per user session
 │   └── config.py       ⚙️ settings from .env
 ├── tests/
-│   └── test_agent.py   ✅ 30 offline tests (fake LLM, fake APIs)
+│   └── test_agent.py   ✅ 41 offline tests (fake LLM, fake APIs)
 ├── chat.py             💬 terminal chat that shows every step
 ├── main.py             🌐 FastAPI: POST /chat
 └── requirements.txt
@@ -298,6 +299,10 @@ Every one of these came from a real run and now has a test:
 | 13-16 Dec was counted as 4 nights | Nights are calculated from dates in code |
 | Dates given in a refused message were forgotten | Refused messages stay in memory too |
 | Exhausted quota made each step take 91 s | Long rate-limit waits switch to the backup model, plus a circuit breaker |
+| The backup model invented "Hotel A, B, C" and a budget, marked "live" | Code checks every ₹ amount in the answer against tool results and sends the answer back if one is invented |
+| A ₹4k budget for 4 people and 5 days was called "a bit tight" | The budget tool compares the user's budget with the cheapest possible version and returns FITS, OVER or UNREALISTIC |
+| The weak model sent the off-topic refusal for a valid trip | Refusing is left to the scope guard only; a refusal inside the loop is sent back |
+| Hit the step limit right after all the data arrived | The last step is tool-free, so it answers with what it has |
 
 ---
 

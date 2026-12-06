@@ -140,6 +140,8 @@ TOOL_SCHEMAS = [
              "distance_km": {"type": "number", "description": "One-way distance from get_route"},
              "travel_mode": {"type": "string", "enum": ["car", "bus", "train", "flight"]},
              "style": {"type": "string", "enum": ["budget", "mid", "premium"]},
+             "user_budget": {"type": "number", "description": "The user's total budget in rupees, "
+                             "if they gave one ('4k' = 4000; per person x people if they said per person)"},
              "overrides": {"type": "object", "description": "Rates the user gave, e.g. "
                            "{\"hotel_per_room_night\": 2000}. Keys: " + ", ".join(sorted(OVERRIDABLE))}},
             ["people", "start_date", "end_date", "distance_km", "travel_mode"]),
@@ -218,7 +220,7 @@ class Tools:
     def _get_weather(self, place: str, start_date: str, days: int = 3) -> str:
         place, coords = self._place(place)
         if coords is None:
-            return "Error: unknown place. Call find_city first and use its exact label."
+            return self._unknown()
         try:
             start = date.fromisoformat(start_date)
         except ValueError:
@@ -230,10 +232,14 @@ class Tools:
         if not 1 <= days <= 7:
             return "Error: days must be 1 to 7."
         end = start + timedelta(days=days - 1)
-        if end > last_day:
+        if start > last_day:
             return (f"No forecast yet: forecasts only go up to {last_day}. This is still a valid "
-                    "trip. Say so, give general advice for that place and month (labelled as "
-                    "general advice, not a forecast), and suggest checking closer to the date.")
+                    "trip. Say so, give general advice for that place and month in words "
+                    "(no weather table, no invented numbers), and suggest checking closer to the date.")
+        note = ""
+        if end > last_day:  # part of the trip is forecast: return that part
+            note = f"\nNo forecast yet after {last_day}: say so for the later days, don't invent numbers."
+            end = last_day
         key = f"weather|{place}|{start}|{end}"
         if cached := self._cached(key):
             return cached
@@ -249,14 +255,14 @@ class Tools:
             lines.append(f"{day}: {d['temperature_2m_min'][i]}°C to {d['temperature_2m_max'][i]}°C, "
                          f"rain chance {d['precipitation_probability_max'][i]}%, "
                          f"snow {d['snowfall_sum'][i]} cm, UV {d['uv_index_max'][i]}")
-        return self._store(key, "\n".join(lines))
+        return self._store(key, "\n".join(lines) + note)
 
     # --- 3. get_route ----------------------------------------------------------
     def _get_route(self, from_place: str, to_place: str) -> str:
         from_place, a = self._place(from_place)
         to_place, b = self._place(to_place)
         if a is None or b is None:
-            return "Error: unknown place. Call find_city for both places and use their exact labels."
+            return self._unknown()
         key = f"route|{from_place}|{to_place}"
         if cached := self._cached(key):
             return cached
@@ -284,7 +290,7 @@ class Tools:
     def _get_hotels(self, place: str, check_in: str, check_out: str) -> str:
         place, coords = self._place(place)
         if coords is None:
-            return "Error: unknown place. Call find_city first and use its exact label."
+            return self._unknown()
         try:
             start, end = date.fromisoformat(check_in), date.fromisoformat(check_out)
         except ValueError:
@@ -326,7 +332,8 @@ class Tools:
 
     # --- 5. estimate_budget ----------------------------------------------------
     def _estimate_budget(self, people: int, start_date: str, end_date: str, distance_km: float,
-                         travel_mode: str, style: str = "mid", overrides: dict | None = None) -> str:
+                         travel_mode: str, style: str = "mid", overrides: dict | None = None,
+                         user_budget: float | None = None) -> str:
         # Nights are counted by code, not by the model: 13-16 Dec is 3 nights.
         try:
             nights = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
@@ -337,6 +344,42 @@ class Tools:
             return "Error: people 1-30, nights 1-30, distance_km 0-5000."
         if travel_mode not in ("car", "bus", "train", "flight") or style not in ("budget", "mid", "premium"):
             return "Error: travel_mode must be car/bus/train/flight and style budget/mid/premium."
+
+        rate, stay_source = self._rates(style, overrides)
+        lines, total = _cost(people, nights, distance_km, travel_mode, rate, stay_source)
+        body = "\n".join(f"- {name}: {inr(cost)}  ({how})" for name, cost, how in lines)
+        live = "Stay uses live hotel prices; " if "LIVE" in stay_source else ""
+        out = (f"Budget for {nights} nights / {nights + 1} days, {style} style. {live}travel, food and "
+               f"local costs are estimates from the rates shown, which the user can change.\n{body}\n"
+               f"TOTAL: {inr(total)}  =  {inr(total / people)} per person")
+        if user_budget:
+            out += "\n" + self._budget_check(float(user_budget), total, people, nights,
+                                              distance_km, travel_mode, overrides)
+        return out
+
+    def _budget_check(self, wanted: float, total: float, people: int, nights: int,
+                      distance_km: float, travel_mode: str, overrides: dict | None) -> str:
+        """Compare the plan with the user's budget, using code, not the model's judgement."""
+        cheap_rate, cheap_source = self._rates("budget", overrides)
+        modes = ("flight",) if travel_mode == "flight" else ("car", "bus", "train")
+        mode, cheapest = min(((m, _cost(people, nights, distance_km, m, cheap_rate, cheap_source)[1])
+                              for m in modes), key=lambda x: x[1])
+        how = (f"cheapest version = {mode}, rooms at {inr(cheap_rate['hotel_per_room_night'])}/night, "
+               f"food {inr(cheap_rate['food_per_person_day'])} and local "
+               f"{inr(cheap_rate['local_per_person_day'])} per person per day")
+        head = f"USER BUDGET {inr(wanted)} total ({inr(wanted / people)} per person); {how}. "
+        if total <= wanted:
+            return head + "VERDICT: FITS. The plan is within the budget."
+        if cheapest <= wanted:
+            return (head + f"VERDICT: OVER by {inr(total - wanted)}, but the cheapest version "
+                    f"(budget hotels, cheapest transport, budget food) costs {inr(cheapest)} and fits. "
+                    "Offer that version.")
+        return (head + f"VERDICT: UNREALISTIC. Even the cheapest version costs {inr(cheapest)} "
+                f"({inr(cheapest / people)} per person), {inr(cheapest - wanted)} more than the budget. "
+                "Tell the user plainly. Suggest real ways to cut: fewer nights, day trips without a "
+                "hotel, dharamshala or hostel stays, more people per room, or a bigger budget.")
+
+    def _rates(self, style: str, overrides: dict | None) -> tuple[dict, str]:
         rate = {k: (v[style] if isinstance(v, dict) else v) for k, v in RATES.items()}
         stay_source = "estimated rate"
         if self.hotel_prices:  # live prices from get_hotels beat the table
@@ -344,42 +387,11 @@ class Tools:
             rate["hotel_per_room_night"] = round(pick(self.hotel_prices))
             stay_source = f"LIVE {style} price of {len(self.hotel_prices)} hotels"
         for k, v in (overrides or {}).items():
-            if k == "hotel_per_room_night":
-                stay_source = "your price"
             if k in OVERRIDABLE and isinstance(v, (int, float)) and v >= 0:
                 rate[k] = v
-        days, rooms = nights + 1, math.ceil(people / PEOPLE_PER_ROOM)
-        round_trip = 2 * distance_km
-
-        if travel_mode == "car":
-            cars = math.ceil(people / PEOPLE_PER_CAR)
-            travel = cars * round_trip * rate["car_per_km"]
-            travel_note = f"{cars} car(s) x {round_trip:.0f} km round trip x {inr(rate['car_per_km'])}/km"
-        elif travel_mode == "flight":
-            travel = people * 2 * rate["flight_per_person_one_way"]
-            travel_note = f"{people} people x 2 flights x {inr(rate['flight_per_person_one_way'])}"
-        else:
-            per_km = rate[f"{travel_mode}_per_person_km"]
-            travel = people * round_trip * per_km
-            travel_note = f"{people} people x {round_trip:.0f} km x {inr(per_km)}/km"
-
-        lines = [
-            ("Travel", travel, travel_note),
-            ("Stay", rooms * nights * rate["hotel_per_room_night"],
-             f"{rooms} room(s) x {nights} nights x {inr(rate['hotel_per_room_night'])}, {stay_source}"),
-            ("Food", people * days * rate["food_per_person_day"],
-             f"{people} people x {days} days x {inr(rate['food_per_person_day'])}"),
-            ("Local cabs & entry fees", people * days * rate["local_per_person_day"],
-             f"{people} people x {days} days x {inr(rate['local_per_person_day'])}"),
-        ]
-        subtotal = sum(cost for _, cost, _ in lines)
-        lines.append(("Buffer (10%)", subtotal * BUFFER, "for surprises"))
-        total = subtotal * (1 + BUFFER)
-        body = "\n".join(f"- {name}: {inr(cost)}  ({how})" for name, cost, how in lines)
-        live = "Stay uses live hotel prices; " if "LIVE" in stay_source else ""
-        return (f"Budget for {nights} nights / {days} days, {style} style. {live}travel, food and "
-                f"local costs are estimates from the rates shown, which the user can change.\n{body}\n"
-                f"TOTAL: {inr(total)}  =  {inr(total / people)} per person")
+                if k == "hotel_per_room_night":
+                    stay_source = "your price"
+        return rate, stay_source
 
     # --- 6. save_preference ----------------------------------------------------
     def _save_preference(self, note: str) -> str:
@@ -402,8 +414,15 @@ class Tools:
         """Look up a place found by find_city, forgiving a small typo ("Shimna" -> "Shimla")."""
         if place in self.places:
             return place, self.places[place]
-        close = difflib.get_close_matches(place, list(self.places), n=1, cutoff=0.9)
-        return (close[0], self.places[close[0]]) if close else (place, None)
+        # Compare without case and extra spaces: "Bodhi Gaya , Bihar" -> "Bodh Gaya, Bihar, India"
+        by_key = {_norm(label): label for label in self.places}
+        close = difflib.get_close_matches(_norm(place), list(by_key), n=1, cutoff=0.85)
+        return (by_key[close[0]], self.places[by_key[close[0]]]) if close else (place, None)
+
+    def _unknown(self) -> str:
+        """Error for a place label the model got wrong, listing the right ones so it can fix it."""
+        known = "; ".join(self.places) or "none yet"
+        return f"Error: unknown place. Use a label exactly as find_city returned it. Known places: {known}"
 
     def _cached(self, key: str) -> str | None:
         hit = self._cache.get(key)
@@ -417,6 +436,35 @@ class Tools:
         return value
 
 
+def _cost(people: int, nights: int, distance_km: float, mode: str, rate: dict,
+          stay_source: str) -> tuple[list[tuple[str, float, str]], float]:
+    """The budget lines and total. Plain arithmetic, so it can be tested exactly."""
+    days, rooms, round_trip = nights + 1, math.ceil(people / PEOPLE_PER_ROOM), 2 * distance_km
+    if mode == "car":
+        cars = math.ceil(people / PEOPLE_PER_CAR)
+        travel = cars * round_trip * rate["car_per_km"]
+        note = f"{cars} car(s) x {round_trip:.0f} km round trip x {inr(rate['car_per_km'])}/km"
+    elif mode == "flight":
+        travel = people * 2 * rate["flight_per_person_one_way"]
+        note = f"{people} people x 2 flights x {inr(rate['flight_per_person_one_way'])}"
+    else:
+        per_km = rate[f"{mode}_per_person_km"]
+        travel = people * round_trip * per_km
+        note = f"{people} people x {round_trip:.0f} km x {inr(per_km)}/km by {mode}"
+    lines = [
+        ("Travel", travel, note),
+        ("Stay", rooms * nights * rate["hotel_per_room_night"],
+         f"{rooms} room(s) x {nights} nights x {inr(rate['hotel_per_room_night'])}, {stay_source}"),
+        ("Food", people * days * rate["food_per_person_day"],
+         f"{people} people x {days} days x {inr(rate['food_per_person_day'])}"),
+        ("Local cabs & entry fees", people * days * rate["local_per_person_day"],
+         f"{people} people x {days} days x {inr(rate['local_per_person_day'])}"),
+    ]
+    subtotal = sum(cost for _, cost, _ in lines)
+    lines.append(("Buffer (10%)", subtotal * BUFFER, "for surprises"))
+    return lines, subtotal * (1 + BUFFER)
+
+
 def _clear_winner(results: list[dict]) -> str | None:
     """'Name, State' of the match that is clearly the big city (Delhi; Udaipur in Rajasthan;
     Dubai in the UAE rather than a village called Dubai in UP), so the user isn't asked."""
@@ -426,6 +474,10 @@ def _clear_winner(results: list[dict]) -> str | None:
     if top >= 100_000 and second < top / 5:
         return ", ".join(x for x in (ranked[0]["name"], ranked[0].get("admin1")) if x)
     return None
+
+
+def _norm(label: str) -> str:
+    return re.sub(r"\s*,\s*", ", ", " ".join(label.lower().split()))
 
 
 def _haversine_km(a: dict, b: dict) -> int:

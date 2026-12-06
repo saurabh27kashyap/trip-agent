@@ -3,7 +3,8 @@
 Input:  length limit, prompt-injection patterns (free, before any LLM call).
 Scope:  one small LLM call per message: is this about travel?
         If not, a fixed refusal, and the agent never runs.
-Output: never send an empty answer or a raw error to the user. If the user wrote in
+Output: never send an empty answer or a raw error to the user. Every rupee amount in
+        the answer must come from a tool result or the user (ungrounded_prices). If the user wrote in
         English letters and the answer came back in Devanagari, ask for a rewrite.
 Abuse:  a per-client rate limit.
 """
@@ -78,6 +79,32 @@ _DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 def wrong_script(user_text: str, answer: str) -> bool:
     """True if the user wrote in English letters but the answer came back in Devanagari."""
     return not _DEVANAGARI.search(user_text) and len(_DEVANAGARI.findall(answer)) > 20
+
+
+# "₹1,500", "Rs 4k", and ranges like "₹20-25k" (both ends count, and the k applies to both)
+_RUPEES = re.compile(r"(?:₹|\brs\.?|\binr)\s?(\d[\d,]*(?:\.\d+)?)"
+                     r"(?:\s?[-–‑]\s?₹?\s?(\d[\d,]*(?:\.\d+)?))?\s?(k\b)?", re.IGNORECASE)
+_NUMBER = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s?(k\b)?", re.IGNORECASE)
+
+
+def _value(digits: str, k: str | None) -> int:
+    return round(float(digits.replace(",", "")) * (1000 if k else 1))
+
+
+def ungrounded_prices(answer: str, sources: str) -> list[str]:
+    """Rupee amounts in the answer that appear in no tool result or user message.
+    The model must not invent prices, and a prompt alone doesn't stop it."""
+    known = [_value(d, k) for d, k in _NUMBER.findall(sources)]
+
+    def grounded(v: int) -> bool:  # rounding is fine: "₹45k" for ₹45,170 (within 2%)
+        return v < 100 or any(abs(v - n) <= 0.02 * n for n in known if n >= 100)
+
+    invented = []
+    for m in _RUPEES.finditer(answer):
+        amounts = [_value(d, m.group(3)) for d in (m.group(1), m.group(2)) if d]
+        if not all(grounded(v) for v in amounts):
+            invented.append(m.group(0).strip())
+    return invented
 
 
 def check_output(text: str | None) -> str:

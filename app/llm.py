@@ -64,9 +64,10 @@ class LLM:
         # Circuit breaker: a model that said "wait N seconds" is skipped until then.
         self._paused_until: dict[str, float] = {}
 
-    def chat(self, messages: list[dict], tools: list[dict]):
-        """One model reply (may ask for tools), with retry and fallback."""
-        return self._with_retry(self._models, messages=messages, tools=tools,
+    def chat(self, messages: list[dict], tools: list[dict], tool_choice: str = "auto"):
+        """One model reply (may ask for tools), with retry and fallback.
+        tool_choice="none" makes it answer with what it already has."""
+        return self._with_retry(self._models, messages=messages, tools=tools, tool_choice=tool_choice,
                                 temperature=0.3, reasoning_effort="low")
 
     def classify(self, system: str, user: str) -> dict:
